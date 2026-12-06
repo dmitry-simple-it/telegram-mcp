@@ -2,6 +2,7 @@
 
 import json
 from typing import Optional, Union
+from uuid import UUID
 
 from telegram_mcp.reply_store import ReplyStore
 from telegram_mcp.runtime import (
@@ -20,6 +21,22 @@ async def find_codex_endpoint(session_id):
     return await find(session_id)
 
 
+def _validate_assistant_context(session_id):
+    context = UUID(session_id)
+    if context.version != 4 or str(context) != session_id:
+        raise ValueError("An assistant context UUID from ASSISTANT_REPLY_CONTEXT is required")
+
+
+def _message_topic(message, entity):
+    header = getattr(message, "reply_to", None)
+    topic = getattr(header, "reply_to_top_id", None)
+    if topic is None and getattr(header, "forum_topic", False):
+        topic = getattr(header, "reply_to_msg_id", None)
+    if topic is None and getattr(entity, "forum", False):
+        topic = 1
+    return topic
+
+
 async def backfill_history(cl, entity, subscription, store):
     """Close the send→subscribe race and recover replies from a brief server outage."""
     count = 0
@@ -34,17 +51,12 @@ async def backfill_history(cl, entity, subscription, store):
         ):
             continue
         header = getattr(message, "reply_to", None)
-        topic = getattr(header, "reply_to_top_id", None)
-        if topic is None and getattr(header, "forum_topic", False):
-            topic = getattr(header, "reply_to_msg_id", None)
-        if topic is None and getattr(entity, "forum", False):
-            topic = 1
         store.observe(
             account=subscription["account"],
             chat_id=subscription["chat_id"],
             message_id=message.id,
             sender_id=getattr(message, "sender_id", None),
-            topic_id=topic,
+            topic_id=_message_topic(message, entity),
             reply_to=getattr(header, "reply_to_msg_id", None),
         )
     return count
@@ -84,13 +96,17 @@ async def subscribe_reply(
     For Codex: read CODEX_THREAD_ID from your execution environment once, then pass
     it as session_id. The shared HTTP server cannot infer the calling thread.
     Exact existing loaded thread/socket is verified; no new Codex process is launched.
-    This release supports Codex only. Ordinary follow-ups and media count, not only replies.
     Register immediately after a question, using its sent message ID as anchor.
-    At task completion cancel this subscription. No authorization to send messages,
+    For the Telegram assistant bot, use client="assistant" and the exact
+    ASSISTANT_REPLY_CONTEXT from the current run as session_id. Register against
+    a sent outgoing message. The bot resumes Claude on the first reply batch.
+    In a group, set sender_id to include ordinary follow-ups from that person;
+    without a sender filter only direct replies to the sent message count.
+    No authorization to send messages,
     modify client data, fix code or deploy is granted by a subscription/event.
     """
-    if client != "codex":
-        raise ValueError("Claude subscriptions must be created through its stdio channel")
+    if client not in ("codex", "assistant"):
+        raise ValueError("Use codex or the Telegram assistant bot reply adapter")
     if account is None:
         if len(clients) != 1:
             raise ValueError("Explicit account required for multiple Telegram accounts")
@@ -99,7 +115,17 @@ async def subscribe_reply(
     cl = get_client(account)
     entity = await resolve_entity(chat_id, cl)
     target = get_marked_id(entity)
-    endpoint = await find_codex_endpoint(session_id)
+    if client == "assistant":
+        _validate_assistant_context(session_id)
+        anchor = await cl.get_messages(entity, ids=after_message_id) if after_message_id > 0 else None
+        if not anchor or not getattr(anchor, "out", False):
+            raise ValueError("The assistant subscription must anchor an outgoing message")
+        anchor_topic = _message_topic(anchor, entity)
+        if topic_id is not None and topic_id != anchor_topic:
+            raise ValueError("The supplied topic does not match the outgoing message")
+        topic_id, endpoint, mode = anchor_topic, "", "first_reply"
+    else:
+        endpoint = await find_codex_endpoint(session_id)
     store = ReplyStore()
     result = store.subscribe(
         account=account,
@@ -119,6 +145,19 @@ async def subscribe_reply(
         # Subscription stays armed for new events; expose incomplete recovery.
         result["history_backfill_error"] = type(exc).__name__
     return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Get Assistant Reply Events", idempotentHint=True))
+async def get_assistant_replies(session_id: str) -> str:
+    """Read reply metadata using the assistant context. Acknowledge after accepting it."""
+    _validate_assistant_context(session_id)
+    store = ReplyStore()
+    deliveries = store.prepare(client="assistant", session_id=session_id)
+    active = any(
+        sub["status"] == "active"
+        for sub in store.list_subscriptions(client="assistant", session_id=session_id)
+    )
+    return json.dumps({"active": active, "deliveries": deliveries})
 
 
 @mcp.tool(annotations=ToolAnnotations(title="List Reply Subscriptions", readOnlyHint=True))
@@ -150,6 +189,7 @@ async def ack_reply_event(delivery_id: str, session_id: str) -> str:
 
 __all__ = [
     "subscribe_reply",
+    "get_assistant_replies",
     "list_reply_subscriptions",
     "cancel_reply_subscription",
     "ack_reply_event",

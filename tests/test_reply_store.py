@@ -66,6 +66,17 @@ def test_filters_account_sender_topic_and_anchor(tmp_path):
     assert batch["message_ids"] == [15]  # ordinary message with no reply_to is valid
 
 
+def test_bot_group_wait_without_sender_requires_a_reply_to_its_question(tmp_path):
+    store = ReplyStore(tmp_path / "db")
+    sub = make_sub(store, client="assistant", chat_id=-100, topic_id=55, endpoint="")
+    observe(store, 11, chat_id=-100, topic_id=55)
+    observe(store, 12, chat_id=-100, topic_id=55, reply_to=9)
+    observe(store, 13, chat_id=-100, topic_id=55, reply_to=10)
+    (batch,) = store.prepare(client="assistant", now=110)
+    assert batch["subscription_id"] == sub["id"]
+    assert batch["message_ids"] == [13]
+
+
 def test_registration_after_reply_duplicate_ingest_and_out_of_order(tmp_path):
     store = ReplyStore(tmp_path / "db")
     observe(store, 12)

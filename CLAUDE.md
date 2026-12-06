@@ -211,7 +211,10 @@ as anchor. Codex reads `CODEX_THREAD_ID` from its execution environment and uses
 or `bin/telegram-replies subscribe <chat> --after <id>`. A wake-up must be ACKed first, then the
 agent reads the real message/media and continues the existing authorized task. Cancel subscriptions
 at task completion. No new messaging, implementation or production permissions are implied.
-Don't claim automatic follow-up without a working adapter. Claude is deferred by the owner.
+Claude inside `assistent` uses `client="assistant"` and the `ASSISTANT_REPLY_CONTEXT`
+supplied by the bot. The bot reads ready deliveries with `get_assistant_replies` and
+resumes the saved Claude session. Standalone Claude Code remains deferred.
+Don't claim automatic follow-up without a working adapter.
 
 Implementation: `reply_store.py` (independent SQLite metadata queue), `reply_codex.py` (existing
 private app-server socket, native queue/add + queue/start with atomic idle check and uncertain-send

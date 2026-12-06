@@ -111,8 +111,8 @@ class ReplyStore:
         settle_seconds=6,
         now=None,
     ):
-        if client not in ("codex", "claude"):
-            raise ValueError("client must be codex or claude")
+        if client not in ("codex", "claude", "assistant"):
+            raise ValueError("client must be codex, claude or assistant")
         if not session_id or len(session_id) > 200:
             raise ValueError("Explicit session_id is required")
         if not account or not isinstance(chat_id, int) or chat_id == 0:
@@ -243,7 +243,8 @@ class ReplyStore:
                 rows = db.execute(
                     """SELECT e.* FROM events e WHERE account=? AND chat_id=?
                     AND message_id>? AND (? IS NULL OR sender_id=?)
-                    AND (? IS NULL OR topic_id=?) AND NOT EXISTS (
+                    AND (? IS NULL OR topic_id=?)
+                    AND (?=0 OR reply_to=?) AND NOT EXISTS (
                         SELECT 1 FROM assignments a WHERE a.subscription_id=? AND a.event_id=e.id)
                     ORDER BY e.message_id""",
                     (
@@ -254,6 +255,8 @@ class ReplyStore:
                         sub["sender_id"],
                         sub["topic_id"],
                         sub["topic_id"],
+                        int(sub["client"] == "assistant" and sub["chat_id"] < 0 and sub["sender_id"] is None),
+                        sub["anchor"],
                         sub["id"],
                     ),
                 ).fetchall()

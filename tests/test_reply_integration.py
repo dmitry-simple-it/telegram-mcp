@@ -1,6 +1,8 @@
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -79,7 +81,48 @@ async def test_real_mcp_lists_subscription_and_ack_tools(store):
         "list_reply_subscriptions",
         "cancel_reply_subscription",
         "ack_reply_event",
+        "get_assistant_replies",
     } <= names
+
+
+@pytest.mark.asyncio
+async def test_bot_subscription_checks_anchor_and_delivers_only_to_its_context(store, monkeypatch):
+    from telegram_mcp.tools import replies
+
+    anchor = SimpleNamespace(
+        id=10, out=False,
+        reply_to=SimpleNamespace(reply_to_top_id=55, reply_to_msg_id=55, forum_topic=True),
+    )
+
+    class Client:
+        get_messages = AsyncMock(return_value=anchor)
+
+        async def iter_messages(self, entity, **kwargs):
+            for mid, sender, topic in [(11, 8, 55), (12, 7, 56), (13, 7, 55)]:
+                msg = event(mid=mid, sender=sender, topic=topic).message
+                yield SimpleNamespace(id=mid, sender_id=sender, out=False, reply_to=msg.reply_to)
+
+    monkeypatch.setattr(replies, "resolve_entity", AsyncMock(return_value=SimpleNamespace(forum=True)))
+    monkeypatch.setattr(replies, "get_marked_id", lambda e: -100)
+    monkeypatch.setattr(replies, "get_client", lambda account=None: Client())
+    monkeypatch.setattr(replies, "clients", {"default": object()})
+    context = str(uuid4())
+    args = dict(chat_id=-100, after_message_id=10, session_id=context, client="assistant", sender_id=7)
+    with pytest.raises(ValueError, match="outgoing"):
+        await replies.subscribe_reply(**args)
+    anchor.out = True
+    with pytest.raises(ValueError, match="topic"):
+        await replies.subscribe_reply(**args, topic_id=56)
+    sub = json.loads(await replies.subscribe_reply(**args))
+    assert (sub["client"], sub["topic_id"], sub["mode"]) == ("assistant", 55, "first_reply")
+    store.prepare(now=time.time() + 10)
+    assert json.loads(await replies.get_assistant_replies(str(uuid4()))) == {"active": False, "deliveries": []}
+    first_read = json.loads(await replies.get_assistant_replies(context))
+    (delivery,) = first_read["deliveries"]
+    assert first_read["active"] and delivery["message_ids"] == [13]
+    assert json.loads(await replies.get_assistant_replies(context)) == first_read
+    await replies.ack_reply_event(delivery["id"], context)
+    assert json.loads(await replies.get_assistant_replies(context)) == {"active": False, "deliveries": []}
 
 
 @pytest.mark.asyncio
