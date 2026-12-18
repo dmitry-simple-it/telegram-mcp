@@ -19,6 +19,10 @@ class RpcError(RuntimeError):
     pass
 
 
+class CodexUnavailable(ValueError):
+    """Only delivery is unavailable. Invalid registration arguments must still fail."""
+
+
 class CodexConnection:
     def __init__(self, endpoint, timeout=8):
         self.endpoint = str(endpoint)
@@ -115,7 +119,7 @@ async def find_codex_endpoint(session_id, directory=None):
         raise ValueError("Explicit Codex thread ID required (CODEX_THREAD_ID)")
     directory = Path(directory or f"/tmp/codex-daemon-{os.getuid()}")
     if not directory.exists():
-        raise ValueError("No running Codex app-server control sockets")
+        raise CodexUnavailable("No running Codex app-server control sockets")
     for path in sorted(directory.iterdir()):
         try:
             if not path.is_socket():
@@ -132,7 +136,9 @@ async def find_codex_endpoint(session_id, directory=None):
         except Exception:
             # Invalid legacy socket protocol is not a reason to attach to another thread.
             continue
-    raise ValueError("Exact Codex thread is not loaded on any accessible private control socket")
+    raise CodexUnavailable(
+        "Exact Codex thread is not loaded on any accessible private control socket"
+    )
 
 
 def delivery_marker(delivery_id):
@@ -194,6 +200,9 @@ async def start_queued(store, conn, batch, queued_id):
 
 async def cleanup_inactive(store):
     for batch in store.inactive_deliveries():
+        if not batch["endpoint"]:
+            store.mark_cleared(batch["id"])
+            continue
         try:
             async with CodexConnection(batch["endpoint"]) as conn:
                 queued_id = await conn.queued_delivery(batch["session_id"], batch["id"])
@@ -231,6 +240,9 @@ async def dispatch_once(store=None):
             # failed. Keep the uncertain intent, never guess by sending again.
             pass
     for batch in ready:
+        if not batch["endpoint"]:
+            # A Desktop heartbeat reads these batches. Never launch/resume a second writer.
+            continue
         claimed = False
         enqueued = False
         try:
@@ -238,7 +250,7 @@ async def dispatch_once(store=None):
                 thread = await conn.thread(batch["session_id"])
                 if thread.get("status", {}).get("type") != "idle":
                     continue
-                if not store.claim(batch["id"]):
+                if not store.claim(batch["id"], endpoint=batch["endpoint"]):
                     continue
                 claimed = True
                 result = await conn.rpc(

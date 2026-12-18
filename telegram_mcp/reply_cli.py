@@ -20,6 +20,7 @@ def parser():
     sub.add_argument("--session-id", default=os.getenv("CODEX_THREAD_ID"))
     sub.add_argument("--account", default="default")
     sub.add_argument("--sender-id", type=int)
+    sub.add_argument("--allowed-bot-id", type=int, help="Allow this bot's direct replies only")
     sub.add_argument("--topic-id", type=int)
     sub.add_argument(
         "--mode", choices=["first_reply", "until_task_complete"], default="until_task_complete"

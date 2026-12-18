@@ -242,8 +242,9 @@ async def _on_new_incoming(event, account: str = "default") -> None:
         sender = await event.get_sender()
         if sender is None:
             return
-        if getattr(sender, "bot", False) or getattr(sender, "is_self", False):
+        if getattr(sender, "is_self", False) or getattr(event.message, "out", False):
             return
+        is_bot = bool(getattr(sender, "bot", False))
         # Independent durable inbox, before legacy watch/feed filters. Observing
         # here means the feed and each session get their own copy of the event.
         try:
@@ -261,10 +262,11 @@ async def _on_new_incoming(event, account: str = "default") -> None:
                 account=account, chat_id=chat_id, message_id=event.message.id,
                 sender_id=getattr(sender, "id", None), topic_id=topic,
                 reply_to=getattr(header, "reply_to_msg_id", None),
+                is_bot=is_bot,
             )
         except Exception:
             logging.getLogger("telegram_mcp").error("Cannot persist reply event")
-        if not event.is_private and chat_id not in _watched_chats:
+        if is_bot or (not event.is_private and chat_id not in _watched_chats):
             return
         only_sender = None if event.is_private else _watched_chats.get(chat_id)
         if only_sender is not None and getattr(sender, "id", None) != only_sender:

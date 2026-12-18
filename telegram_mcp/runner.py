@@ -214,8 +214,8 @@ async def _main() -> None:
         )
         from telegram_mcp.reply_codex import dispatcher_loop
 
-        from telegram_mcp.tools.replies import recover_reply_history
-        recovery_task = asyncio.create_task(recover_reply_history())
+        from telegram_mcp.tools.replies import reply_history_loop
+        recovery_task = asyncio.create_task(reply_history_loop())
         replies_task = asyncio.create_task(dispatcher_loop())
         try:
             await _serve(transport)

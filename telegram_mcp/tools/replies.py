@@ -1,10 +1,14 @@
 """Session-bound reply subscriptions. Never send messages or infer an HTTP caller's session."""
 
+import asyncio
 import json
+import logging
+import time
 from typing import Optional, Union
 from uuid import UUID
 
-from telegram_mcp.reply_store import ReplyStore
+from telegram_mcp.reply_codex import CodexUnavailable
+from telegram_mcp.reply_store import POLL_INTERVAL, ReplyStore
 from telegram_mcp.runtime import (
     mcp,
     ToolAnnotations,
@@ -46,9 +50,14 @@ async def backfill_history(cl, entity, subscription, store):
         count += 1
         if count > 1000:
             raise ValueError("More than 1000 messages after the anchor; narrow the subscription")
-        if getattr(message, "out", False) or getattr(
-            getattr(message, "sender", None), "bot", False
-        ):
+        if getattr(message, "out", False):
+            continue
+        sender = getattr(message, "sender", None)
+        if sender is None and hasattr(message, "get_sender"):
+            sender = await message.get_sender()
+            if sender is None:
+                continue
+        if getattr(sender, "is_self", False):
             continue
         header = getattr(message, "reply_to", None)
         store.observe(
@@ -58,18 +67,18 @@ async def backfill_history(cl, entity, subscription, store):
             sender_id=getattr(message, "sender_id", None),
             topic_id=_message_topic(message, entity),
             reply_to=getattr(header, "reply_to_msg_id", None),
+            is_bot=bool(getattr(sender, "bot", False)),
         )
     return count
 
 
-async def recover_reply_history(store=None):
+async def recover_reply_history(store=None, *, deferred_only=False):
     """Recover active waits after daemon downtime without a second Telegram client."""
-    import logging
-    import time
-
     store = store or ReplyStore()
     for sub in store.list_subscriptions():
         if sub["status"] != "active" or sub["expires_at"] <= time.time():
+            continue
+        if deferred_only and (sub["client"] != "codex" or sub["endpoint"]):
             continue
         try:
             cl = get_client(sub["account"])
@@ -77,6 +86,18 @@ async def recover_reply_history(store=None):
             await backfill_history(cl, entity, sub, store)
         except Exception:
             logging.getLogger("telegram_mcp").error("Reply history recovery incomplete")
+
+
+async def reply_history_loop():
+    """Recover all accounts on restart, then only waits with no Desktop socket."""
+    startup = True
+    while True:
+        try:
+            await recover_reply_history(deferred_only=not startup)
+            startup = False
+        except Exception:
+            logging.getLogger("telegram_mcp").error("Reply history recovery failed")
+        await asyncio.sleep(POLL_INTERVAL)
 
 
 @mcp.tool(annotations=ToolAnnotations(title="Subscribe to Telegram Replies", openWorldHint=True))
@@ -90,18 +111,23 @@ async def subscribe_reply(
     mode: str = "until_task_complete",
     ttl_seconds: int = 172800,
     account: Optional[str] = None,
+    allowed_bot_id: Optional[int] = None,
 ) -> str:
     """Automatically continue an existing session when a person replies in Telegram.
 
     For Codex: read CODEX_THREAD_ID from your execution environment once, then pass
     it as session_id. The shared HTTP server cannot infer the calling thread.
-    Exact existing loaded thread/socket is verified; no new Codex process is launched.
+    No new Codex process is launched. If poll_interval_seconds is returned, create
+    one native heartbeat for THIS thread every 15 minutes. List its subscriptions,
+    ACK pending deliveries, read their messages and stop the heartbeat when done.
+    allowed_bot_id opts in one numeric bot only for direct replies to the sent question.
     Register immediately after a question, using its sent message ID as anchor.
     For the Telegram assistant bot, use client="assistant" and the exact
     ASSISTANT_REPLY_CONTEXT from the current run as session_id. Register against
     a sent outgoing message. The bot resumes Claude on the first reply batch.
-    In a group, set sender_id to include ordinary follow-ups from that person;
-    without a sender filter only direct replies to the sent message count.
+    In a group, set sender_id to receive ordinary follow-ups from that person.
+    Without it, assistant, polling and bot-enabled waits require direct group replies.
+    Older native Codex waits without filters observe all human messages in the topic.
     No authorization to send messages,
     modify client data, fix code or deploy is granted by a subscription/event.
     """
@@ -117,15 +143,23 @@ async def subscribe_reply(
     target = get_marked_id(entity)
     if client == "assistant":
         _validate_assistant_context(session_id)
+        endpoint, mode = "", "first_reply"
+    else:
+        try:
+            endpoint = await find_codex_endpoint(session_id)
+        except (CodexUnavailable, OSError):
+            # No socket means no push. Persist a scoped pull wait, never attach elsewhere.
+            if str(UUID(session_id)) != session_id:
+                raise ValueError("An exact Codex thread UUID is required")
+            endpoint = ""
+    if not endpoint or allowed_bot_id is not None:
         anchor = await cl.get_messages(entity, ids=after_message_id) if after_message_id > 0 else None
-        if not anchor or not getattr(anchor, "out", False):
-            raise ValueError("The assistant subscription must anchor an outgoing message")
+        if not anchor or not getattr(anchor, "out", False) or anchor.id != after_message_id:
+            raise ValueError("The subscription must anchor an outgoing message")
         anchor_topic = _message_topic(anchor, entity)
         if topic_id is not None and topic_id != anchor_topic:
             raise ValueError("The supplied topic does not match the outgoing message")
-        topic_id, endpoint, mode = anchor_topic, "", "first_reply"
-    else:
-        endpoint = await find_codex_endpoint(session_id)
+        topic_id = anchor_topic
     store = ReplyStore()
     result = store.subscribe(
         account=account,
@@ -134,6 +168,8 @@ async def subscribe_reply(
         client=client,
         session_id=session_id,
         endpoint=endpoint,
+        deferred=client == "codex" and not endpoint,
+        allowed_bot_id=allowed_bot_id,
         sender_id=sender_id,
         topic_id=topic_id,
         mode=mode,
@@ -144,6 +180,13 @@ async def subscribe_reply(
     except Exception as exc:
         # Subscription stays armed for new events; expose incomplete recovery.
         result["history_backfill_error"] = type(exc).__name__
+    if result["client"] == "codex" and not result["endpoint"]:
+        result.update(
+            delivery="poll", poll_interval_seconds=POLL_INTERVAL,
+            next_action="Create or reuse one 15-minute Codex heartbeat for this exact thread. "
+            "Call list_reply_subscriptions, ACK pending.id before reading its message_ids. "
+            "Stop the heartbeat when no active polling subscriptions remain.",
+        )
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -162,8 +205,27 @@ async def get_assistant_replies(session_id: str) -> str:
 
 @mcp.tool(annotations=ToolAnnotations(title="List Reply Subscriptions", readOnlyHint=True))
 async def list_reply_subscriptions(session_id: str) -> str:
-    """List active/completed/cancelled Telegram waits bound to the exact session_id."""
-    return json.dumps(ReplyStore().list_subscriptions(session_id=session_id), ensure_ascii=False)
+    """List this thread's waits. For polling waits ACK pending.id then read its message_ids."""
+    if not session_id:
+        raise ValueError("Explicit session_id is required")
+    store = ReplyStore()
+    rows = store.list_subscriptions(session_id=session_id)
+    ready = {
+        b["subscription_id"]: b
+        for b in store.deliveries(client="codex", status="ready", session_id=session_id)
+        if not b["endpoint"]
+    }
+    for row in rows:
+        if row["client"] != "codex" or row["endpoint"] or row["status"] != "active":
+            continue
+        if row["expires_at"] <= time.time():
+            row["status"] = "expired"
+            continue
+        row.update(delivery="poll", poll_interval_seconds=POLL_INTERVAL)
+        batch = ready.get(row["id"])
+        if batch:
+            row["pending"] = {"id": batch["id"], "message_ids": batch["message_ids"]}
+    return json.dumps(rows, ensure_ascii=False)
 
 
 @mcp.tool(annotations=ToolAnnotations(title="Cancel Reply Subscription", openWorldHint=False))

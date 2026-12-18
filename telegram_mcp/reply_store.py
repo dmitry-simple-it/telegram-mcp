@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 MAX_TTL = 7 * 86400
+POLL_INTERVAL = 15 * 60
 
 
 def default_db_path():
@@ -59,6 +60,14 @@ class ReplyStore:
                     subscription_id TEXT NOT NULL, event_id INTEGER NOT NULL,
                     delivery_id TEXT NOT NULL, PRIMARY KEY(subscription_id,event_id));
             """)
+            # executescript ends the previous transaction. Serialize additive upgrades
+            # with other clients (including the local CLI) on existing installations.
+            db.execute("BEGIN IMMEDIATE")
+            if "is_bot" not in {r["name"] for r in db.execute("PRAGMA table_info(events)")}:
+                db.execute("ALTER TABLE events ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0")
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(subscriptions)")}
+            if "allowed_bot_id" not in columns:
+                db.execute("ALTER TABLE subscriptions ADD COLUMN allowed_bot_id INTEGER")
 
     @contextmanager
     def connection(self):
@@ -84,15 +93,23 @@ class ReplyStore:
         sender_id=None,
         topic_id=None,
         reply_to=None,
+        is_bot=False,
         now=None,
     ):
         now = time.time() if now is None else now
         with self.connection() as db:
+            if is_bot and not db.execute(
+                """SELECT 1 FROM subscriptions WHERE client='codex' AND status='active'
+                AND expires_at>? AND account=? AND chat_id=? AND allowed_bot_id=?
+                AND anchor=? AND topic_id IS ? LIMIT 1""",
+                (now, account, chat_id, sender_id, reply_to, topic_id),
+            ).fetchone():
+                return
             db.execute(
                 """INSERT OR IGNORE INTO events
-                (account,chat_id,message_id,sender_id,topic_id,reply_to,received_at)
-                VALUES (?,?,?,?,?,?,?)""",
-                (account, chat_id, message_id, sender_id, topic_id, reply_to, now),
+                (account,chat_id,message_id,sender_id,topic_id,reply_to,received_at,is_bot)
+                VALUES (?,?,?,?,?,?,?,?)""",
+                (account, chat_id, message_id, sender_id, topic_id, reply_to, now, int(is_bot)),
             )
 
     def subscribe(
@@ -104,6 +121,8 @@ class ReplyStore:
         client,
         session_id,
         endpoint="",
+        deferred=False,
+        allowed_bot_id=None,
         sender_id=None,
         topic_id=None,
         mode="until_task_complete",
@@ -123,14 +142,16 @@ class ReplyStore:
             raise ValueError("TTL must be 1s..7d and settle_seconds 0..60")
         if mode not in ("first_reply", "until_task_complete"):
             raise ValueError("Unsupported subscription mode")
-        if client == "codex" and not endpoint:
+        if client == "codex" and not endpoint and not deferred:
             raise ValueError("A verified Codex Unix socket endpoint is required")
+        if allowed_bot_id is not None and (client != "codex" or allowed_bot_id <= 0):
+            raise ValueError("A positive bot ID is supported only for Codex")
         now = time.time() if now is None else now
         with self.connection() as db:
             existing = db.execute(
                 """SELECT * FROM subscriptions WHERE account=? AND chat_id=?
                 AND anchor=? AND client=? AND session_id=? AND sender_id IS ? AND topic_id IS ?
-                AND mode=? AND status='active' AND expires_at>?""",
+                AND allowed_bot_id IS ? AND mode=? AND status='active' AND expires_at>?""",
                 (
                     account,
                     chat_id,
@@ -139,13 +160,18 @@ class ReplyStore:
                     session_id,
                     sender_id,
                     topic_id,
+                    allowed_bot_id,
                     mode,
                     now,
                 ),
             ).fetchone()
             if existing:
                 result = dict(existing)
-                if existing["endpoint"] != endpoint:
+                # Never downgrade a native submission of uncertain outcome to polling.
+                if existing["endpoint"] != endpoint and (endpoint or not db.execute(
+                    "SELECT 1 FROM deliveries WHERE subscription_id=? AND status IN ('sending','sent')",
+                    (existing["id"],),
+                ).fetchone()):
                     db.execute(
                         "UPDATE subscriptions SET endpoint=? WHERE id=?",
                         (endpoint, existing["id"]),
@@ -167,7 +193,7 @@ class ReplyStore:
             db.execute(
                 """INSERT INTO subscriptions
                 (id,account,chat_id,anchor,sender_id,topic_id,client,session_id,endpoint,mode,
-                 settle,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 settle,created_at,expires_at,allowed_bot_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     sid,
                     account,
@@ -182,6 +208,7 @@ class ReplyStore:
                     settle_seconds,
                     now,
                     now + ttl_seconds,
+                    allowed_bot_id,
                 ),
             )
             return dict(db.execute("SELECT * FROM subscriptions WHERE id=?", (sid,)).fetchone())
@@ -240,9 +267,18 @@ class ReplyStore:
                     (sub["id"],),
                 ).fetchone():
                     continue
+                scoped_group = sub["client"] == "assistant" or (
+                    sub["client"] == "codex" and (
+                        not sub["endpoint"] or sub["allowed_bot_id"] is not None
+                    )
+                )
+                direct_only = scoped_group and sub["chat_id"] < 0 and sub["sender_id"] is None
                 rows = db.execute(
                     """SELECT e.* FROM events e WHERE account=? AND chat_id=?
-                    AND message_id>? AND (? IS NULL OR sender_id=?)
+                    AND message_id>? AND (
+                        (is_bot=0 AND (? IS NULL OR sender_id=?))
+                        OR (is_bot=1 AND sender_id=? AND reply_to=? AND topic_id IS ?)
+                    )
                     AND (? IS NULL OR topic_id=?)
                     AND (?=0 OR reply_to=?) AND NOT EXISTS (
                         SELECT 1 FROM assignments a WHERE a.subscription_id=? AND a.event_id=e.id)
@@ -253,9 +289,12 @@ class ReplyStore:
                         sub["anchor"],
                         sub["sender_id"],
                         sub["sender_id"],
+                        sub["allowed_bot_id"],
+                        sub["anchor"],
                         sub["topic_id"],
                         sub["topic_id"],
-                        int(sub["client"] == "assistant" and sub["chat_id"] < 0 and sub["sender_id"] is None),
+                        sub["topic_id"],
+                        int(direct_only),
                         sub["anchor"],
                         sub["id"],
                     ),
@@ -324,7 +363,7 @@ class ReplyStore:
                 (delivery_id,),
             )
 
-    def claim(self, delivery_id, *, now=None):
+    def claim(self, delivery_id, *, endpoint=None, now=None):
         now = time.time() if now is None else now
         with self.connection() as db:
             return (
@@ -332,8 +371,8 @@ class ReplyStore:
                     """UPDATE deliveries SET status='sending', attempts=attempts+1,
                 updated_at=? WHERE id=? AND status='ready' AND next_attempt<=?
                 AND EXISTS (SELECT 1 FROM subscriptions WHERE id=subscription_id
-                            AND status='active' AND expires_at>?)""",
-                    (now, delivery_id, now, now),
+                            AND status='active' AND expires_at>? AND (? IS NULL OR endpoint=?))""",
+                    (now, delivery_id, now, now, endpoint, endpoint),
                 ).rowcount
                 == 1
             )
